@@ -1,9 +1,9 @@
 #!/bin/bash
 #SBATCH -t 0-04:00:00
 #SBATCH --job-name=THOR_score
-#SBATCH --gpus-per-node=A40:1
-#SBATCH --account=CHANGE_ME     # site-specific; or delete this line
-##SBATCH -p <partition>        # site-specific; uncomment and set
+#SBATCH --gpus-per-node=1
+#SBATCH --account=naiss2026-4-1230-gpu     # site-specific; or delete this line
+#SBATCH -p gpu        # site-specific; uncomment and set
 #SBATCH -o %x_%j.out
 
 # ---------------------------------------------------------------------------
@@ -29,14 +29,14 @@
 # Paths. Nothing here needs editing for a normal clone: THOR_ROOT is resolved
 # from the directory you submitted from (sbatch) or the script's own location.
 # Override any of these by exporting them, e.g.
-#     FASTA=/scratch/$USER/seqs.fasta sbatch score_sequences.sh
+#     FASTA_SUBPATH=other_set/seqs.fasta sbatch score_sequences.sh
 # ---------------------------------------------------------------------------
 if [ -z "${THOR_ROOT:-}" ]; then
     _here=${SLURM_SUBMIT_DIR:-$(cd "$(dirname "$0")" && pwd)}
     THOR_ROOT=$(cd "$_here" 2>/dev/null && git rev-parse --show-toplevel 2>/dev/null) || THOR_ROOT=""
     [ -n "$THOR_ROOT" ] || THOR_ROOT=$(cd "$_here/../.." && pwd)
 fi
-THOR_IMAGE=${THOR_IMAGE:-$THOR_ROOT/thor.sif}
+THOR_IMAGE=${THOR_IMAGE:-$THOR_ROOT/env/singularity/thor_gpu.sif}
 THOR_DATA=${THOR_DATA:-$THOR_ROOT/data}
 THOR_RESULTS=${THOR_RESULTS:-$THOR_DATA/results}
 THOR_LOG=${THOR_LOG:-$THOR_ROOT/log}
@@ -52,20 +52,51 @@ module purge
 SRC_DIR=${THOR_ROOT}
 IMAGE=${THOR_IMAGE}
 
-# The annotated FASTA: wildtypes and variants together.
-FASTA=${FASTA:-${THOR_DATA}/Test_sequences_score/test_sequences.fasta}
-# Structures named <wildtype>.cif or <wildtype>.pdb. Leave empty for ESM only,
-# which leaves n_bad_both at 0 - nothing can disagree with both models when
-# there is only one.
-STRUCTURE_DIR=${STRUCTURE_DIR:-${THOR_DATA}/Test_sequences_score/Structures}
-# Where everything lands. The zip is written beside it.
-OUTPUT_DIR=${OUTPUT_DIR:-${THOR_RESULTS}/test_sequences_scored}
+# ---------------------------------------------------------------------------
+# Inside the container only the bound directories exist, under the names the
+# binds give them: ${THOR_DATA} is /data, ${THOR_RESULTS} is /results,
+# ${THOR_ROOT} is /ThermalGAN. A host path handed to the python script is not
+# found there - that is what "No such FASTA" meant. So each location below is
+# written once, relative to data/ or results/, and both forms are derived from
+# it: the host form for the checks in this script, the container form for the
+# python call. Anything outside those three trees needs a bind of its own.
+# ---------------------------------------------------------------------------
+# The annotated FASTA: wildtypes and variants together, relative to data/.
+FASTA_SUBPATH=${FASTA_SUBPATH:-Test_sequences_score/test_sequences.fasta}
+# Structures named <wildtype>.cif or <wildtype>.pdb, relative to data/. Set it
+# empty for ESM only, which leaves n_bad_both at 0 - nothing can disagree with
+# both models when there is only one.
+STRUCTURE_SUBPATH=${STRUCTURE_SUBPATH-Test_sequences_score/Structures}  # no colon: an empty value means ESM only
+# Where everything lands, under results/. The zip is written *beside* this
+# directory, so it has to sit inside a bound tree with a real parent - at the
+# container root the zip would land on the read-only root filesystem.
+OUTPUT_NAME=${OUTPUT_NAME:-test_sequences_scored}
 
-# ProteinMPNN is a separate tool, not part of this repo or the image - it is a
-# git checkout, bind-mounted below. Clone it wherever you like, keeping it
-# outside the repo if you would rather not see it as untracked:
+FASTA_HOST=${THOR_DATA}/${FASTA_SUBPATH}
+FASTA=/data/${FASTA_SUBPATH}
+OUTPUT_HOST=${THOR_RESULTS}/${OUTPUT_NAME}
+OUTPUT_DIR=/results/${OUTPUT_NAME}
+if [ -n "${STRUCTURE_SUBPATH}" ]; then
+    STRUCTURE_HOST=${THOR_DATA}/${STRUCTURE_SUBPATH}
+    STRUCTURE_DIR=/data/${STRUCTURE_SUBPATH}
+else
+    STRUCTURE_HOST=""
+    STRUCTURE_DIR=""
+fi
+
+# The temperature predictor, as the container sees it. weights/ is gitignored,
+# so it exists only where someone put it - worth an ls before queueing, since
+# this step runs after ESM and would waste the whole pass.
+OGT_CONFIG=${OGT_CONFIG:-/ThermalGAN/config/Classifier/config_classifier1.yaml}
+OGT_WEIGHTS=${OGT_WEIGHTS:-"/ThermalGAN/weights/OGT/Model1/variables/variables /ThermalGAN/weights/OGT/Model2/variables/variables /ThermalGAN/weights/OGT/Model3/variables/variables"}
+
+# ProteinMPNN is the one path that stays exactly as it is on the host: it is
+# bound at its own location (${MPNN_DIR}:${MPNN_DIR}) rather than remapped, so
+# the same string is valid on both sides. It is a separate tool, not part of
+# this repo or the image - clone it wherever you like:
 #     git clone https://github.com/dauparas/ProteinMPNN ~/ProteinMPNN
-# Left unset, the first of these that holds a checkout is used.
+# Left unset, the first of these that holds a checkout is used, which picks up
+# the clone sitting beside the repo.
 MPNN_WHERE=""
 if [ -z "${MPNN_DIR:-}" ]; then
     for _cand in "${THOR_ROOT}/ProteinMPNN" "${THOR_ROOT}/../ProteinMPNN" "${HOME}/ProteinMPNN"; do
@@ -104,10 +135,18 @@ DATA_DIR=${THOR_DATA}
 RESULTS_DIR=${THOR_RESULTS}
 LOG_DIR=${THOR_LOG}
 
-mkdir -p "${OUTPUT_DIR}"
+mkdir -p "${OUTPUT_HOST}"
+
+# Everything below is checked on the host, where these paths are real. The
+# container sees the same files under the names derived above.
+if [ ! -f "${FASTA_HOST}" ]; then
+    echo "No such FASTA: ${FASTA_HOST}" >&2
+    echo "FASTA_SUBPATH is read relative to ${THOR_DATA}, which the container sees as /data." >&2
+    exit 1
+fi
 
 STRUCTURE_ARGS=()
-if [ -n "${STRUCTURE_DIR}" ] && [ -d "${STRUCTURE_DIR}" ]; then
+if [ -n "${STRUCTURE_DIR}" ] && [ -d "${STRUCTURE_HOST}" ]; then
     # Check before singularity does: a missing bind source fails as a mount
     # error deep in container setup, which says nothing about what to do.
     if [ ! -f "${MPNN_DIR}/protein_mpnn_run.py" ]; then
@@ -128,14 +167,14 @@ MSG
     fi
     STRUCTURE_ARGS+=(--structures "${STRUCTURE_DIR}" --mpnn_dir "${MPNN_DIR}")
     MPNN_BIND=",${MPNN_DIR}:${MPNN_DIR}"
-    echo "Structures from ${STRUCTURE_DIR}"
+    echo "Structures from ${STRUCTURE_HOST} (seen as ${STRUCTURE_DIR})"
 else
     STRUCTURE_ARGS+=(--skip_mpnn)
     MPNN_BIND=""
     echo "No structure directory; scoring on ESM alone"
 fi
 
-echo "Running score_sequences.py on ${FASTA}"
+echo "Running score_sequences.py on ${FASTA_HOST} (seen as ${FASTA})"
 singularity exec \
   -H "$(pwd)" \
   --bind ${DATA_DIR}:/data,${RESULTS_DIR}:/results,${LOG_DIR}:/log,${SRC_DIR}:/ThermalGAN${MPNN_BIND} \
@@ -143,6 +182,8 @@ singularity exec \
   python3 /ThermalGAN/src/scripts/score_sequences.py \
     "${FASTA}" \
     --out_dir "${OUTPUT_DIR}" \
+    --ogt_config "${OGT_CONFIG}" \
+    --ogt_weights ${OGT_WEIGHTS} \
     ${STRUCTURE_ARGS[@]+"${STRUCTURE_ARGS[@]}"} \
     --tradeoff ${TRADEOFF} \
     --bad_llr ${BAD_LLR} \
@@ -156,4 +197,4 @@ singularity exec \
     --batch_tokens ${BATCH_TOKENS} \
     ${ESM_BF16}
 
-echo "Results under ${OUTPUT_DIR}; download ${OUTPUT_DIR}.zip"
+echo "Results under ${OUTPUT_HOST}; download ${OUTPUT_HOST}.zip"

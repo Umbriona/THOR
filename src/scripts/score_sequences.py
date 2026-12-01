@@ -1042,6 +1042,9 @@ def main(argv=None) -> int:
         if out_root != args.input:
             shutil.copytree(args.input, out_root, dirs_exist_ok=True)
     else:
+        print(args.input)
+        print(f"type of input {type(args.input)}")
+        print(f"Is it actualy a file? {args.input.is_file()}")
         if not args.input.is_file():
             raise SystemExit(f"No such FASTA: {args.input}")
         out_root = args.out_dir or args.input.parent / f"{args.input.stem}_scored"
