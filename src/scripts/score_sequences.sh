@@ -1,9 +1,9 @@
 #!/bin/bash
 #SBATCH -t 0-04:00:00
 #SBATCH --job-name=THOR_score
-#SBATCH --gpus-per-node=A40:1
-#SBATCH --account=CHANGE_ME     # site-specific; or delete this line
-##SBATCH -p <partition>        # site-specific; uncomment and set
+#SBATCH --gpus-per-node=1
+#SBATCH --account=naiss2026-4-1230-gpu     # site-specific; or delete this line
+#SBATCH -p gpu        # site-specific; uncomment and set
 #SBATCH -o %x_%j.out
 
 # ---------------------------------------------------------------------------
@@ -36,7 +36,7 @@ if [ -z "${THOR_ROOT:-}" ]; then
     THOR_ROOT=$(cd "$_here" 2>/dev/null && git rev-parse --show-toplevel 2>/dev/null) || THOR_ROOT=""
     [ -n "$THOR_ROOT" ] || THOR_ROOT=$(cd "$_here/../.." && pwd)
 fi
-THOR_IMAGE=${THOR_IMAGE:-$THOR_ROOT/thor.sif}
+THOR_IMAGE=${THOR_IMAGE:-$THOR_ROOT/env/singularity/thor_gpu.sif}
 THOR_DATA=${THOR_DATA:-$THOR_ROOT/data}
 THOR_RESULTS=${THOR_RESULTS:-$THOR_DATA/results}
 THOR_LOG=${THOR_LOG:-$THOR_ROOT/log}
@@ -53,7 +53,7 @@ SRC_DIR=${THOR_ROOT}
 IMAGE=${THOR_IMAGE}
 
 # The annotated FASTA: wildtypes and variants together.
-FASTA=${FASTA:-${THOR_DATA}/Test_sequences_score/test_sequences.fasta}
+FASTA=${FASTA:-/data/Test_sequences_score/test_sequences.fasta}
 # Structures named <wildtype>.cif or <wildtype>.pdb. Leave empty for ESM only,
 # which leaves n_bad_both at 0 - nothing can disagree with both models when
 # there is only one.
@@ -63,7 +63,7 @@ OUTPUT_DIR=${OUTPUT_DIR:-${THOR_RESULTS}/test_sequences_scored}
 
 # ProteinMPNN is not in the image - it is a git checkout, bind-mounted below.
 #     git clone https://github.com/dauparas/ProteinMPNN ${THOR_ROOT}/ProteinMPNN
-MPNN_DIR=${MPNN_DIR:-${THOR_ROOT}/ProteinMPNN}
+MPNN_DIR=${MPNN_DIR:-/nobackup/proj/flash/snic2022-6-127/personal/sandravi/ProteinMPNN}
 
 ########################
 # Scoring knobs
@@ -105,11 +105,11 @@ fi
 echo "Running score_sequences.py on ${FASTA}"
 singularity exec \
   -H "$(pwd)" \
-  --bind ${DATA_DIR}:/data,${RESULTS_DIR}:/results,${LOG_DIR}:/log,${SRC_DIR}:/ThermalGAN${MPNN_BIND} \
+  --bind ${DATA_DIR}:/data,${RESULTS_DIR}:/results,${OUTPUT_DIR}:/output,${LOG_DIR}:/log,${SRC_DIR}:/ThermalGAN${MPNN_BIND} \
   --nv ${IMAGE} \
   python3 /ThermalGAN/src/scripts/score_sequences.py \
     "${FASTA}" \
-    --out_dir "${OUTPUT_DIR}" \
+    --out_dir /output \
     ${STRUCTURE_ARGS[@]+"${STRUCTURE_ARGS[@]}"} \
     --tradeoff ${TRADEOFF} \
     --bad_llr ${BAD_LLR} \
