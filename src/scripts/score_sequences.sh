@@ -93,6 +93,24 @@ mkdir -p "${OUTPUT_DIR}"
 
 STRUCTURE_ARGS=()
 if [ -n "${STRUCTURE_DIR}" ] && [ -d "${STRUCTURE_DIR}" ]; then
+    # Check before singularity does: a missing bind source fails as a mount
+    # error deep in container setup, which says nothing about what to do.
+    if [ ! -f "${MPNN_DIR}/protein_mpnn_run.py" ]; then
+        cat >&2 <<MSG
+No ProteinMPNN checkout at ${MPNN_DIR}.
+
+It is neither part of this repo nor in the image - it is bind-mounted from a
+clone. Make one, from a login node (compute nodes usually have no network):
+
+    git clone https://github.com/dauparas/ProteinMPNN ${MPNN_DIR}
+
+The model weights come with the clone, so nothing else is needed. Or point
+MPNN_DIR at an existing checkout, or set STRUCTURE_DIR= to score on ESM alone -
+which leaves n_bad_both at 0, since nothing can disagree with both models when
+there is only one.
+MSG
+        exit 1
+    fi
     STRUCTURE_ARGS+=(--structures "${STRUCTURE_DIR}" --mpnn_dir "${MPNN_DIR}")
     MPNN_BIND=",${MPNN_DIR}:${MPNN_DIR}"
     echo "Structures from ${STRUCTURE_DIR}"

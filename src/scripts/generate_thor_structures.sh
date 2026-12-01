@@ -88,6 +88,19 @@ mkdir -p "${OUTPUT_DIR}"
 # Only pass the structure flags when a directory was actually given.
 STRUCTURE_ARGS=()
 if [ -n "${STRUCTURE_DIR}" ] && [ -d "${STRUCTURE_DIR}" ]; then
+    # Check before singularity does: a missing bind source fails as a mount
+    # error deep in container setup, which says nothing about what to do.
+    if [ ! -f "${MPNN_DIR}/protein_mpnn_run.py" ]; then
+        cat >&2 <<MSG
+No ProteinMPNN checkout at ${MPNN_DIR}. It is bind-mounted from a clone, not
+part of this repo or the image. Make one, from a login node:
+
+    git clone https://github.com/dauparas/ProteinMPNN ${MPNN_DIR}
+
+Or point MPNN_DIR at an existing checkout, or set STRUCTURE_DIR= to run ESM-only.
+MSG
+        exit 1
+    fi
     STRUCTURE_ARGS+=(--structure_dir "${STRUCTURE_DIR}" --mpnn_dir "${MPNN_DIR}" --mpnn_weight "${MPNN_WEIGHT}")
     [ -n "${MPNN_CHAIN}" ] && STRUCTURE_ARGS+=(--mpnn_chain "${MPNN_CHAIN}")
     MPNN_BIND=",${MPNN_DIR}:${MPNN_DIR}"
