@@ -1,11 +1,12 @@
 #!/bin/bash
 #SBATCH --job-name=THOR_example_features
-#SBATCH --account=CHANGE_ME     # site-specific; or delete this line
+#SBATCH --account=naiss2026-4-1230-gpu     # site-specific; or delete this line
 #SBATCH --nodes=1
 #SBATCH --gres=gpu:1
 #SBATCH --ntasks-per-node=1
 #SBATCH --time=0-02:00:00
 #SBATCH --output=%x.%j.out
+#SBATCH -p gpu
 
 # Compute ESM-1v features for the four example splits and write them as
 # TFRecords, ready for train_thor.py.
@@ -29,7 +30,7 @@ if [ -z "${THOR_ROOT:-}" ]; then
     THOR_ROOT=$(cd "$_here" 2>/dev/null && git rev-parse --show-toplevel 2>/dev/null) || THOR_ROOT=""
     [ -n "$THOR_ROOT" ] || THOR_ROOT=$(cd "$_here/../.." && pwd)
 fi
-THOR_IMAGE=${THOR_IMAGE:-$THOR_ROOT/thor.sif}
+THOR_IMAGE=${THOR_IMAGE:-$THOR_ROOT/env/singularity/thor_gpu.sif}
 THOR_DATA=${THOR_DATA:-$THOR_ROOT/data}
 
 # ESM model used to compute per-position likelihoods. Stock ESM-1v is what the
