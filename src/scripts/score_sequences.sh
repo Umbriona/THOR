@@ -61,9 +61,24 @@ STRUCTURE_DIR=${STRUCTURE_DIR:-${THOR_DATA}/Test_sequences_score/Structures}
 # Where everything lands. The zip is written beside it.
 OUTPUT_DIR=${OUTPUT_DIR:-${THOR_RESULTS}/test_sequences_scored}
 
-# ProteinMPNN is not in the image - it is a git checkout, bind-mounted below.
-#     git clone https://github.com/dauparas/ProteinMPNN ${THOR_ROOT}/ProteinMPNN
-MPNN_DIR=${MPNN_DIR:-${THOR_ROOT}/ProteinMPNN}
+# ProteinMPNN is a separate tool, not part of this repo or the image - it is a
+# git checkout, bind-mounted below. Clone it wherever you like, keeping it
+# outside the repo if you would rather not see it as untracked:
+#     git clone https://github.com/dauparas/ProteinMPNN ~/ProteinMPNN
+# Left unset, the first of these that holds a checkout is used.
+MPNN_WHERE=""
+if [ -z "${MPNN_DIR:-}" ]; then
+    for _cand in "${THOR_ROOT}/ProteinMPNN" "${THOR_ROOT}/../ProteinMPNN" "${HOME}/ProteinMPNN"; do
+        if [ -f "${_cand}/protein_mpnn_run.py" ]; then
+            MPNN_DIR=$(cd "${_cand}" && pwd)   # resolved, so the bind path is clean
+            break
+        fi
+    done
+    if [ -z "${MPNN_DIR:-}" ]; then
+        MPNN_DIR=${THOR_ROOT}/ProteinMPNN
+        MPNN_WHERE=", nor beside the repo, nor in ${HOME}"
+    fi
+fi
 
 ########################
 # Scoring knobs
@@ -97,7 +112,7 @@ if [ -n "${STRUCTURE_DIR}" ] && [ -d "${STRUCTURE_DIR}" ]; then
     # error deep in container setup, which says nothing about what to do.
     if [ ! -f "${MPNN_DIR}/protein_mpnn_run.py" ]; then
         cat >&2 <<MSG
-No ProteinMPNN checkout at ${MPNN_DIR}.
+No ProteinMPNN checkout at ${MPNN_DIR}${MPNN_WHERE}.
 
 It is neither part of this repo nor in the image - it is bind-mounted from a
 clone. Make one, from a login node (compute nodes usually have no network):

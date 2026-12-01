@@ -51,9 +51,19 @@ STRUCTURE_DIR=${STRUCTURE_DIR:-${THOR_DATA}/structures/CHANGE_ME}
 # Results root; each record gets its own subdirectory under it.
 OUTPUT_DIR=${OUTPUT_DIR:-${THOR_RESULTS}/thor_structures}
 
-# ProteinMPNN is not in the image - it is a git checkout, bind-mounted below.
-#     git clone https://github.com/dauparas/ProteinMPNN ${THOR_ROOT}/ProteinMPNN
-MPNN_DIR=${MPNN_DIR:-${THOR_ROOT}/ProteinMPNN}
+# ProteinMPNN is a separate tool, not part of this repo or the image - it is a
+# git checkout, bind-mounted below. Clone it wherever you like:
+#     git clone https://github.com/dauparas/ProteinMPNN ~/ProteinMPNN
+# Left unset, the first of these that holds a checkout is used.
+if [ -z "${MPNN_DIR:-}" ]; then
+    for _cand in "${THOR_ROOT}/ProteinMPNN" "${THOR_ROOT}/../ProteinMPNN" "${HOME}/ProteinMPNN"; do
+        if [ -f "${_cand}/protein_mpnn_run.py" ]; then
+            MPNN_DIR=$(cd "${_cand}" && pwd)   # resolved, so the bind path is clean
+            break
+        fi
+    done
+    MPNN_DIR=${MPNN_DIR:-${THOR_ROOT}/ProteinMPNN}
+fi
 
 ########################
 # Generation knobs

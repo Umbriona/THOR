@@ -46,11 +46,16 @@ Wrapper: `generate_thor.sh`. Notebook: `generate_thor_colab.ipynb`.
 
 Given a backbone, ProteinMPNN can contribute structure-derived features and a
 per-variant score. Clone it first — it is not a pip package, and its weights
-ship with the checkout:
+ship with the checkout. It is a separate tool rather than a dependency of this
+repo, so it can live anywhere; outside the clone keeps it out of `git status`:
 
 ```
-git clone https://github.com/dauparas/ProteinMPNN
+git clone https://github.com/dauparas/ProteinMPNN ~/ProteinMPNN
 ```
+
+Point `--mpnn_dir` at it. The job scripts take it from `MPNN_DIR`, and with
+that unset they look beside the repo and in `$HOME` before giving up with the
+clone command.
 
 | Argument | |
 |---|---|
