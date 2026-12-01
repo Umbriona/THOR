@@ -246,6 +246,62 @@ a line of slope lambda and the selection is a cut parallel to those lines.
 Colab notebook section 3e. The slide versions of the same two figures, with the
 equations, are `figures/plot_scoring_explainer.py`, which is standalone.
 
+### `scripts/score_sequences.py` — score variants that already exist
+
+The scoring half of `generate_thor.py` applied to sequences someone else made:
+ESM, ProteinMPNN and the temperature predictor, then the ranking — no
+generator, no weights, no run directory. Written for benchmarking a scoring
+setting against experimental outcomes.
+
+The input FASTA holds several unrelated wildtypes and their variants, so the
+work is organised by **family**: one wildtype, its structure, and every variant
+built on it. A variant joins the wildtype whose label is the longest prefix of
+its own (`IsPETase_119_ThermalGAN` → `IsPETase`), and the structure is
+`<structures>/<wildtype>.cif`. The plausibility floors are per family by
+construction — they come from each family's own wildtype — while the
+temperature/risk weight is drawn once from the whole run (`--lambda_scope run`),
+so a score means the same thing in every family. Header format:
+
+    >IsPETase                 | wt  | 25    | Active
+    >IsPETase_119_ThermalGAN  | var | 35.35 | Inactive
+
+that is label, `wt`/`var`, a reported temperature (carried through, never
+scored on), and an optional experimental outcome used only in the evaluation
+tables.
+
+Two stages, because they cost very differently:
+
+    score_sequences.py sequences.fasta --structures Structures --out_dir runs/test
+    score_sequences.py runs/test --stage rank --tradeoff 1.0
+    score_sequences.py runs/test --stage rank --sweep_tradeoff 0,0.25,0.5,1,1.5,2
+
+`score` is the GPU half — ESM once over every sequence, ProteinMPNN once per
+structure, the OGT ensemble once. It writes one self-contained THOR bundle per
+family, in the layout `generate_thor.py` writes, so the Colab notebook,
+`variant_ranking.py` and `repair_variants.py` all read a family directory
+unchanged. `rank` is everything downstream of those probabilities and takes
+seconds, which is what makes a sweep over settings cheap: the probabilities do
+not depend on `--tradeoff`, `--bad_llr` or `--implausible_percentile`.
+
+Output, zipped at the end: `families/<wildtype>/` (FASTA, scoring
+probabilities, `_ranking.csv`, `_substitutions.csv`, figures) and `summary/`
+(`sequences.csv` — one row per sequence, every family, input annotations beside
+the scores; `ranking_all.csv`; `substitutions_all.csv`; `families.csv`;
+`evaluation.csv`; `settings_sweep.csv`).
+
+`evaluation.csv` reports each quantity's AUROC against Active/Inactive at two
+levels. `variant` pools every variant, which treats sequences from one family
+as independent observations; they are not, so where an outcome is recorded per
+family a quantity that merely recognises the family will look predictive.
+`family` takes the median within each family and compares families, which is
+the honest unit in that case — read it first. `settings_sweep.csv` repeats both
+numbers over a grid of settings. The sweep lists need `=` for negative values
+(`--sweep_bad_llr=-1,-2`), or argparse reads the leading minus as a flag.
+
+`score_sequences.sh` submits the GPU half, the same shape as the other job
+scripts: `FASTA`, `STRUCTURE_DIR` and `OUTPUT_DIR` at the top, ProteinMPNN
+bind-mounted from a checkout.
+
 ### `scripts/generate_thor_structures.py` — a FASTA plus a directory of structures
 `generate_thor.py` takes one backbone at a time, because ProteinMPNN features
 describe a single chain — so `--structure` and `--fasta` cannot be combined.
