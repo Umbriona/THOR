@@ -418,9 +418,42 @@ giving up with the clone command.
 
 ```
 FASTA_SUBPATH=my_set/wildtypes.fasta \
-STRUCTURE_SUBPATH=my_set/Structures \
-RUN_SUBPATH=thor_run_2026 sbatch generate_thor_structures.sh
+STRUCTURE_SUBPATH=my_set/Structures sbatch generate_thor_structures.sh
 ```
+
+The generator comes from Hugging Face by default, so a fresh clone needs no
+weights of its own: `MODEL` names one of the published models (`weights_70`
+through `weights_95`, by target sequence identity; `weights_80` is the default
+and what the Colab notebook uses) and the job fetches it into
+`weights/pretrained/` if it is not there. To use a model you trained instead,
+set `RUN_SUBPATH` to its directory under `results/` and `EPOCH` to the epoch to
+load — then nothing is downloaded, and a missing generator is an error rather
+than a fetch. Both scripts also check the temperature predictor's weights on
+the host before starting, since it is loaded *after* the ESM pass and a missing
+file would otherwise waste the whole job; `SKIP_OGT=1` runs without it.
+
+### `scripts/fetch_thor_weights.sh` — pull the pretrained generator
+```
+src/scripts/fetch_thor_weights.sh              # weights_80
+src/scripts/fetch_thor_weights.sh weights_85 weights_95
+```
+
+Fetches `config.yaml` and `generator_G.h5` into `weights/pretrained/<model>/` —
+the only two of the eleven files in a published model directory that generating
+reads. The rest are the discriminators and optimiser state, about 3.4 GB per
+model that matters for resuming training and for nothing else.
+
+It needs nothing but `curl`: the repo is public, so no token, no
+`huggingface_hub`, no python. Every file is checked against the size the Hub
+reports and downloaded to a `.partial` that is moved into place only when it
+matches, so an interrupted download never passes for a finished one and a
+re-run resumes it. Already-complete files are skipped, which makes the script
+safe to call on every job.
+
+**Compute nodes usually have no network.** `generate_thor_structures.sh` calls
+this for you, which works where the job itself can reach the internet; where it
+cannot, run it once on a login node and the job will find the weights already
+there.
 
 ### `scripts/summarise_variants.py` — tables and figures from a variant FASTA
 The Colab notebook's post-processing as a script, so a cluster run and a

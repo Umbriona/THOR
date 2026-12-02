@@ -16,8 +16,13 @@
 # directory of structures - and it needs nothing else:
 #
 #     FASTA_SUBPATH=my_set/wildtypes.fasta \
-#     STRUCTURE_SUBPATH=my_set/Structures \
-#     RUN_SUBPATH=thor_run_2026 sbatch generate_thor_structures.sh
+#     STRUCTURE_SUBPATH=my_set/Structures sbatch generate_thor_structures.sh
+#
+# The generator comes from Hugging Face and is fetched the first time, so a
+# fresh clone needs no weights of its own. Compute nodes usually have no
+# network, so on a cluster fetch it once from a login node first:
+#
+#     src/scripts/fetch_thor_weights.sh weights_80
 #
 # Each record is a separate generate_thor.py call, so ESM is loaded once per
 # sequence. That costs about a minute each - fine for tens of proteins, worth
@@ -67,18 +72,41 @@ FASTA_SUBPATH=${FASTA_SUBPATH:-fasta/CHANGE_ME.fasta}
 # relative to data/. No colon in the default below: an empty value means
 # ESM-only, exactly as before the ProteinMPNN work.
 STRUCTURE_SUBPATH=${STRUCTURE_SUBPATH-structures/CHANGE_ME}
-# The trained run directory (config.yaml + weights/epoch_<n>/), under results/.
-RUN_SUBPATH=${RUN_SUBPATH:-CHANGE_ME}
+# Which generator. By default a pretrained model from Hugging Face, named by
+# the target sequence identity it holds variants near - 70, 75, 80, 85, 90, 95.
+# Lower changes more of the sequence, higher stays closer to it. 80 is what the
+# Colab notebook uses. It is fetched below if it is not here yet.
+MODEL=${MODEL:-weights_80}
+PRETRAINED_SUBPATH=${PRETRAINED_SUBPATH:-weights/pretrained}
+# To use a model you trained instead, set RUN_SUBPATH to its directory under
+# results/ (config.yaml + weights/epoch_<n>/) and EPOCH to the epoch to load.
+# Then nothing is downloaded.
+RUN_SUBPATH=${RUN_SUBPATH:-}
 # Where everything lands, under results/; each record gets a subdirectory, and
 # the zip is written beside it.
 OUTPUT_NAME=${OUTPUT_NAME:-thor_structures}
 
 FASTA_HOST=${THOR_DATA}/${FASTA_SUBPATH}
 FASTA=/data/${FASTA_SUBPATH}
-RUN_HOST=${THOR_RESULTS}/${RUN_SUBPATH}
-RUN_DIR=/results/${RUN_SUBPATH}
 OUTPUT_HOST=${THOR_RESULTS}/${OUTPUT_NAME}
 OUTPUT_DIR=/results/${OUTPUT_NAME}
+
+# A pretrained model is a complete run directory on its own: config.yaml and
+# generator_G.h5 sit at its top, so WEIGHTS_SUBDIR is empty. A directory you
+# trained keeps its weights under weights/epoch_<n>/ instead. The repo is bound
+# at /ThermalGAN, so a pretrained model needs no bind of its own.
+if [ -n "${RUN_SUBPATH}" ]; then
+    RUN_HOST=${THOR_RESULTS}/${RUN_SUBPATH}
+    RUN_DIR=/results/${RUN_SUBPATH}
+    WEIGHTS_SUBDIR=weights/epoch_${EPOCH:-39}
+    PRETRAINED=no
+else
+    RUN_HOST=${THOR_ROOT}/${PRETRAINED_SUBPATH}/${MODEL}
+    RUN_DIR=/ThermalGAN/${PRETRAINED_SUBPATH}/${MODEL}
+    WEIGHTS_SUBDIR=""
+    PRETRAINED=yes
+fi
+
 if [ -n "${STRUCTURE_SUBPATH}" ]; then
     STRUCTURE_HOST=${THOR_DATA}/${STRUCTURE_SUBPATH}
     STRUCTURE_DIR=/data/${STRUCTURE_SUBPATH}
@@ -116,7 +144,8 @@ fi
 ########################
 # Generation knobs
 ########################
-EPOCH=${EPOCH:-39}                       # loads RUN_DIR/weights/epoch_${EPOCH}/generator_G.h5
+EPOCH=${EPOCH:-39}                       # only with RUN_SUBPATH: weights/epoch_${EPOCH}/
+SKIP_OGT=${SKIP_OGT:-}                   # 1 to rank without a predicted temperature
 REPLICATES=${REPLICATES:-10}             # variants per input sequence
 TEMPERATURE=${TEMPERATURE:-1.0}          # sampling temperature
 MPNN_WEIGHT=${MPNN_WEIGHT:-0.3}          # 0 = pure ESM features, 1 = pure structure
@@ -165,10 +194,42 @@ if [ ! -f "${FASTA_HOST}" ]; then
     echo "FASTA_SUBPATH is read relative to ${THOR_DATA}, which the container sees as /data." >&2
     exit 1
 fi
-if [ ! -d "${RUN_HOST}" ]; then
-    echo "No such run directory: ${RUN_HOST}" >&2
-    echo "RUN_SUBPATH is read relative to ${THOR_RESULTS}, which the container sees as /results." >&2
-    exit 1
+# The generator. A pretrained model is fetched if it is missing; a model you
+# trained is yours, so a missing one is an error rather than a download.
+if [ ! -f "${RUN_HOST}/${WEIGHTS_SUBDIR:+${WEIGHTS_SUBDIR}/}generator_G.h5" ] \
+   || [ ! -f "${RUN_HOST}/config.yaml" ]; then
+    if [ "${PRETRAINED}" = "yes" ]; then
+        echo "No ${MODEL} under ${THOR_ROOT}/${PRETRAINED_SUBPATH}; fetching it"
+        THOR_ROOT=${THOR_ROOT} THOR_WEIGHTS=${THOR_ROOT}/${PRETRAINED_SUBPATH} \
+            bash "${THOR_ROOT}/src/scripts/fetch_thor_weights.sh" "${MODEL}"
+    else
+        echo "No generator at ${RUN_HOST}/${WEIGHTS_SUBDIR}/generator_G.h5" >&2
+        echo "RUN_SUBPATH is read relative to ${THOR_RESULTS}, which the container" >&2
+        echo "sees as /results. Leave RUN_SUBPATH unset to use a pretrained model" >&2
+        echo "from Hugging Face instead." >&2
+        exit 1
+    fi
+fi
+
+# The temperature predictor. OGT_WEIGHTS are container paths under /ThermalGAN,
+# which is this repo, so the host form is the same path with ${THOR_ROOT} in
+# front. These are TensorFlow checkpoint prefixes, so it is variables.index that
+# exists on disk, not a file named `variables`.
+if [ -n "${SKIP_OGT}" ]; then
+    OGT_ARGS=(--skip_ogt)
+    echo "Temperature predictor off; variants are ranked on the two models alone"
+else
+    OGT_ARGS=(--ogt_config "${OGT_CONFIG}" --ogt_weights ${OGT_WEIGHTS})
+    for _w in ${OGT_WEIGHTS}; do
+        _host=${THOR_ROOT}${_w#/ThermalGAN}
+        if [ ! -f "${_host}.index" ] && [ ! -f "${_host}" ]; then
+            echo "No temperature-predictor weights at ${_host}" >&2
+            echo "Set OGT_WEIGHTS to the three checkpoints, or SKIP_OGT=1 to rank" >&2
+            echo "without a predicted temperature. They are in ${THOR_HF_REPO:-Umbriona/THOR}" >&2
+            echo "as OGT.tar.gz if this clone has never had them." >&2
+            exit 1
+        fi
+    done
 fi
 if [ "${REPAIR}" != "none" ] && [ -z "${STORE_SCORING_PROBS}" ]; then
     echo "REPAIR=${REPAIR} needs STORE_SCORING_PROBS: a repair ranks the variants" >&2
@@ -223,14 +284,13 @@ singularity exec \
     --implausible_percentile "${IMPLAUSIBLE_PCT}" \
     --zip \
     -- \
-    --weights weights/epoch_${EPOCH} \
+    --weights "${WEIGHTS_SUBDIR}" \
     --replicates ${REPLICATES} \
     --temperature ${TEMPERATURE} \
     --gpu ${GPU_ID} \
     --device ${ESM_DEVICE} \
     --batch_tokens ${BATCH_TOKENS} \
-    --ogt_config "${OGT_CONFIG}" \
-    --ogt_weights ${OGT_WEIGHTS} \
+    "${OGT_ARGS[@]}" \
     --esm_filter_threshold ${NLL_THRESHOLD} \
     --filter_opt_cycles ${OPTIMISATION_CYCLES} \
     --sampling_cycles ${SAMPLING_CYCLES} \

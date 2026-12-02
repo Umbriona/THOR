@@ -85,8 +85,10 @@ else
 fi
 
 # The temperature predictor, as the container sees it. weights/ is gitignored,
-# so it exists only where someone put it - worth an ls before queueing, since
-# this step runs after ESM and would waste the whole pass.
+# so it exists only where someone put it, and this step runs after ESM - hence
+# the host-side check further down, which fails in a second rather than after
+# the whole pass.
+SKIP_OGT=${SKIP_OGT:-}                   # 1 to score without a predicted temperature
 OGT_CONFIG=${OGT_CONFIG:-/ThermalGAN/config/Classifier/config_classifier1.yaml}
 OGT_WEIGHTS=${OGT_WEIGHTS:-"/ThermalGAN/weights/OGT/Model1/variables/variables /ThermalGAN/weights/OGT/Model2/variables/variables /ThermalGAN/weights/OGT/Model3/variables/variables"}
 
@@ -145,6 +147,27 @@ if [ ! -f "${FASTA_HOST}" ]; then
     exit 1
 fi
 
+# OGT_WEIGHTS are container paths under /ThermalGAN, which is this repo, so the
+# host form is the same path with ${THOR_ROOT} in front. They are TensorFlow
+# checkpoint prefixes, so what exists on disk is variables.index, not a file
+# named `variables`.
+if [ -n "${SKIP_OGT}" ]; then
+    OGT_ARGS=(--skip_ogt)
+    echo "Temperature predictor off; delta_T will be empty and ranking is on the models alone"
+else
+    OGT_ARGS=(--ogt_config "${OGT_CONFIG}" --ogt_weights ${OGT_WEIGHTS})
+    for _w in ${OGT_WEIGHTS}; do
+        _host=${THOR_ROOT}${_w#/ThermalGAN}
+        if [ ! -f "${_host}.index" ] && [ ! -f "${_host}" ]; then
+            echo "No temperature-predictor weights at ${_host}" >&2
+            echo "This is loaded after the whole ESM pass, so the job is stopped now" >&2
+            echo "rather than an hour in. Set OGT_WEIGHTS to the three checkpoints," >&2
+            echo "or SKIP_OGT=1 to score without a predicted temperature." >&2
+            exit 1
+        fi
+    done
+fi
+
 STRUCTURE_ARGS=()
 if [ -n "${STRUCTURE_DIR}" ] && [ -d "${STRUCTURE_HOST}" ]; then
     # Check before singularity does: a missing bind source fails as a mount
@@ -182,8 +205,7 @@ singularity exec \
   python3 /ThermalGAN/src/scripts/score_sequences.py \
     "${FASTA}" \
     --out_dir "${OUTPUT_DIR}" \
-    --ogt_config "${OGT_CONFIG}" \
-    --ogt_weights ${OGT_WEIGHTS} \
+    "${OGT_ARGS[@]}" \
     ${STRUCTURE_ARGS[@]+"${STRUCTURE_ARGS[@]}"} \
     --tradeoff ${TRADEOFF} \
     --bad_llr ${BAD_LLR} \
