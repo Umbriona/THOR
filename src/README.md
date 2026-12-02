@@ -292,14 +292,37 @@ Output, zipped at the end: `families/<wildtype>/` (FASTA, scoring
 probabilities, `_ranking.csv`, `_substitutions.csv`, figures) and `summary/`
 (`sequences.csv` — one row per sequence, every family, input annotations beside
 the scores; `ranking_all.csv`; `substitutions_all.csv`; `families.csv`;
-`evaluation.csv`; `settings_sweep.csv`).
+`wildtypes.csv`; `evaluation.csv`; `settings_sweep.csv`).
 
-`evaluation.csv` reports each quantity's AUROC against Active/Inactive at two
+`wildtypes.csv` answers what a wildtype can be scored on at all. Nearly
+everything the ranking produces is measured *against* the wildtype — `delta_T`,
+both llrs, the bad-substitution counts, `risk`, `identity_to_wt` — so for the
+wildtype itself they are zero or undefined, and its row in `sequences.csv` is
+mostly blank. Three quantities are absolute and it has them too: `predicted_OGT`
+from the regressor, `esm_global_nll` (mean `−ln p(residue)` under the sequence's
+own ESM distribution) and `mpnn_global_nll` (the same reading against the
+family's backbone). Within a family all three are directly comparable, since
+every sequence there is the same length and is read against the same structure;
+across families only `predicted_OGT` really is. Beside each sits how many of the
+family's variants beat the wildtype on it. Expect ProteinMPNN to favour the
+wildtype nearly everywhere — it is the sequence the backbone was solved from —
+so a family where several variants beat it is worth a look. Deliberately absent
+is any count of implausible positions: the plausibility floor is the Nth
+percentile of the wildtype's own residues, so the wildtype scores exactly N% of
+its positions implausible whatever its sequence.
+
+`evaluation.csv` reports each quantity's AUROC against Active/Inactive at three
 levels. `variant` pools every variant, which treats sequences from one family
 as independent observations; they are not, so where an outcome is recorded per
 family a quantity that merely recognises the family will look predictive.
 `family` takes the median within each family and compares families, which is
-the honest unit in that case — read it first. `settings_sweep.csv` repeats both
+the honest unit in that case. `within_family` uses only the families that hold
+*both* outcomes, comparing each Active against each Inactive inside its own
+family and pooling those comparisons weighted by how many pairs each family
+contributes — the one level the family confound cannot reach, and the one to
+read first when it has any data. It stays empty until some family is mixed, and
+one mixed family is worth more here than any number of pure ones.
+`settings_sweep.csv` repeats all three
 numbers over a grid of settings. The sweep lists need `=` for negative values
 (`--sweep_bad_llr=-1,-2`), or argparse reads the leading minus as a flag.
 
@@ -316,18 +339,24 @@ works on both sides.
 The other direction from `score_sequences.py`: given outcomes you already have,
 does the score track them, and at which trade-off? Point it at an output
 directory or at the zip, and it checks the run is complete, plots the score
-against the outcome family by family, ranks each quantity by AUROC, and
-recomputes the whole trade-off curve from `sequences.csv` — exactly as
-`variant_ranking.score_metrics` does it, so the cluster's own sweep points land
-on the recomputed lines.
+against the outcome family by family, ranks every quantity by AUROC at each
+level the data supports, recomputes the whole trade-off curve from
+`sequences.csv` — exactly as `variant_ranking.score_metrics` does it, so the
+cluster's own sweep points land on the recomputed lines — and puts each
+wildtype on the absolute axes beside its own variants.
 
 Only the trade-off is free in the notebook. `bad_llr` and
 `implausible_percentile` change `risk` itself, which means re-walking the
-substitutions; that is the rank stage's job, and it needs no GPU.
+substitutions; that is the rank stage's job, and it needs no GPU. Running that
+stage also backfills columns a newer version of the script writes, so a notebook
+section that reports a missing column is usually one `--stage rank` away from
+having it.
 
-Read the family-level numbers first. Where a dataset records one outcome per
-wildtype, the per-variant AUROC is between-family and confounded, and the
-notebook says so beside every number.
+Read `within_family` first where it has data, then `family`. Where every family
+records a single outcome, the per-variant AUROC is between-family and
+confounded, and the notebook says so beside every number. The figures work on
+runs made before any of these levels or columns existed; what is missing is
+named rather than silently dropped.
 
 ### `scripts/generate_thor_structures.py` — a FASTA plus a directory of structures
 `generate_thor.py` takes one backbone at a time, because ProteinMPNN features

@@ -71,7 +71,14 @@ ACTIVITY_WORDS = {"active": "Active", "inactive": "Inactive"}
 # settings; these are fixed once the probabilities exist.
 FIXED_METRICS = ["delta_T", "risk", "mean_llr", "esm_mean_llr", "mpnn_mean_llr",
                  "n_bad_both", "n_bad_one", "n_substitutions", "identity_to_wt",
-                 "reported_temp"]
+                 "reported_temp", "esm_global_nll", "mpnn_global_nll"]
+
+# The quantities that mean something for a sequence on its own, so a wildtype
+# has them too. Everything else in FIXED_METRICS is measured against the
+# wildtype and is zero or undefined for it by construction. `predicted_OGT` is
+# comparable anywhere; the two likelihoods are comparable within a family,
+# where every sequence is read against the same backbone and the same length.
+ABSOLUTE_METRICS = ["predicted_OGT", "esm_global_nll", "mpnn_global_nll"]
 
 
 # --------------------------------------------------------------------------
@@ -332,11 +339,17 @@ def _fmt(value) -> str:
     return "NA" if f is None or math.isinf(f) else f"{f:.4f}"
 
 
-def esm_nll(seq: str, probs: Optional[np.ndarray], wt_seq: Optional[str]):
+def mean_nll(seq: str, probs: Optional[np.ndarray], wt_seq: Optional[str]):
     """Mean negative log-likelihood over all positions, and over substituted ones.
 
     A local copy of `generate_thor.compute_esm_nll`, so that reading a bundle
-    back does not drag in TensorFlow and Torch.
+    back does not drag in TensorFlow and Torch. It needs nothing of ESM beyond
+    the AA20 column order, so the ProteinMPNN backbone distribution goes
+    through it unchanged - there `probs` is the same matrix for every sequence
+    in the family, which is what makes the result comparable across them.
+
+    The first number is absolute: it describes the sequence on its own, so a
+    wildtype has one too. The second needs a wildtype to compare against.
     """
     if probs is None:
         return None, None
@@ -378,13 +391,18 @@ def write_family_bundle(out_dir: Path, name: str, fam: Dict, esm: Dict[str, np.n
         for rec in [wt] + list(fam["variants"]):
             is_wt = rec is wt
             probs = esm.get(rec["label"])
-            global_nll, sub_nll = esm_nll(rec["seq"], probs, None if is_wt else wt_seq)
+            global_nll, sub_nll = mean_nll(rec["seq"], probs, None if is_wt else wt_seq)
+            # The same reading against the backbone, which the wildtype also
+            # gets: within a family it is the one plausibility number that puts
+            # the wildtype and its variants on a single axis.
+            mpnn_nll, _ = mean_nll(rec["seq"], None if mpnn is None else mpnn["probs"], None)
             header = [
                 rec["label"],
                 f"type={'wt' if is_wt else 'variant'}",
                 f"predicted_OGT={_fmt(rec.get('ogt'))}",
                 f"ESM_global_nll={_fmt(global_nll)}",
                 f"ESM_sub_nll={_fmt(sub_nll)}",
+                f"MPNN_global_nll={_fmt(mpnn_nll)}",
                 f"Identity_to_WT(%)={_fmt(identity_to(rec['seq'], wt_seq))}",
                 f"family={name}",
                 f"generator={'NA' if is_wt else generator_of(rec['label'], name)}",
@@ -427,6 +445,13 @@ def load_family_bundles(root: Path) -> Dict[str, Dict]:
     out: Dict[str, Dict] = {}
     for d in sorted(p for p in fam_root.iterdir() if p.is_dir()):
         records, wt, esm, mpnn, delta_t, fasta = vr.load_bundle(d)
+        # Bundles written before MPNN_global_nll existed have the backbone
+        # probabilities but not the number read off them, so fill it in here
+        # rather than making anyone repeat the GPU pass for one column.
+        if mpnn is not None:
+            for rec in records:
+                if not rec.get("MPNN_global_nll"):
+                    rec["MPNN_global_nll"] = _fmt(mean_nll(rec["seq"], mpnn, None)[0])
         out[d.name] = {"dir": d, "records": records, "wt": wt, "esm": esm, "mpnn": mpnn,
                        "delta_t": delta_t, "fasta": fasta,
                        "by_label": {r["label"]: r for r in records}}
@@ -516,6 +541,7 @@ def sequence_table(bundles: Dict[str, Dict], metrics: Sequence[Dict]) -> List[Di
                 "n_substitutions": 0 if is_wt else d.get("n_substitutions"),
                 "identity_to_wt": _as_float(rec.get("Identity_to_WT(%)")),
                 "esm_global_nll": _as_float(rec.get("ESM_global_nll")),
+                "mpnn_global_nll": _as_float(rec.get("MPNN_global_nll")),
                 "esm_mean_llr": _round(d.get("esm_mean_llr")),
                 "mpnn_mean_llr": _round(d.get("mpnn_mean_llr")),
                 "mean_llr": _round(d.get("mean_llr")),
@@ -535,6 +561,56 @@ def sequence_table(bundles: Dict[str, Dict], metrics: Sequence[Dict]) -> List[Di
             })
     rows.sort(key=lambda r: (r["family"], not r["is_wildtype"],
                              r["rank_in_family"] if r["rank_in_family"] is not None else 0))
+    return rows
+
+
+def wildtype_table(seq_rows: Sequence[Dict]) -> List[Dict]:
+    """The wildtypes on the axes that mean something without a wildtype to compare to.
+
+    Most of what the scoring produces is measured against the wildtype -
+    delta_T, both llrs, the bad-substitution counts, risk, identity - so for
+    the wildtype itself they are zero or undefined by construction, and a
+    wildtype row in `sequences.csv` is mostly blank. These three are not:
+    `predicted_OGT` is comparable anywhere, and the two likelihoods are
+    comparable within a family, where every sequence is the same length and is
+    read against the same backbone.
+
+    Beside each one is how many of the family's variants beat the wildtype on
+    it, which is the question an absolute axis exists to answer: did the
+    generator find anything the wildtype does not already do better?
+
+    One trap this deliberately leaves out: any count of implausible positions.
+    The plausibility floor is the Nth percentile of the wildtype's own
+    residues, so the wildtype scores exactly N% of its positions implausible
+    whatever its sequence, and the number says nothing.
+    """
+    rows = []
+    for wt in [r for r in seq_rows if r["is_wildtype"]]:
+        siblings = [r for r in seq_rows
+                    if r["family"] == wt["family"] and not r["is_wildtype"]]
+        row = {
+            "family": wt["family"],
+            "label": wt["label"],
+            "length": wt["length"],
+            "activity": wt["activity"],
+            "reported_temp": wt["reported_temp"],
+            "n_variants": len(siblings),
+        }
+        for metric in ABSOLUTE_METRICS:
+            value = _as_float(wt.get(metric))
+            row[metric] = value
+            # The likelihoods are costs, so lower is better; the temperature is
+            # a gain, so higher is.
+            higher_is_better = metric == "predicted_OGT"
+            beat = None
+            if value is not None:
+                others = [v for v in (_as_float(r.get(metric)) for r in siblings)
+                          if v is not None]
+                beat = sum(1 for v in others
+                           if (v > value if higher_is_better else v < value))
+            row[f"variants_beating_wt_{metric}"] = beat
+        rows.append(row)
+    rows.sort(key=lambda r: r["family"])
     return rows
 
 
@@ -664,6 +740,39 @@ def evaluate(seq_rows: Sequence[Dict], metric_names: Sequence[str],
                     + (f"; {len(mixed)} mixed family/families left out" if mixed else ""),
         })
 
+        # The one level the confound cannot reach: every comparison happens
+        # inside a single family, between sequences that share a wildtype, a
+        # backbone and a generator. It needs families that hold both outcomes,
+        # so it is empty until the data has some - and one such family is worth
+        # more here than all ten pure ones.
+        pair_sum, pair_n, wpos, wneg = 0.0, 0, 0, 0
+        for f in mixed:
+            fr = [r for r in rows if r["family"] == f and vals[r["label"]] is not None]
+            fpos_in = [vals[r["label"]] for r in fr if r["activity"] == "Active"]
+            fneg_in = [vals[r["label"]] for r in fr if r["activity"] == "Inactive"]
+            a = auroc(fpos_in, fneg_in)
+            if a is None:
+                continue
+            # Weighted by comparable pairs, which is the stratified Mann-Whitney
+            # statistic: a family contributing one pair should not outvote one
+            # contributing twenty.
+            pair_sum += a * len(fpos_in) * len(fneg_in)
+            pair_n += len(fpos_in) * len(fneg_in)
+            wpos += len(fpos_in)
+            wneg += len(fneg_in)
+        out.append({
+            "metric": metric, "level": "within_family",
+            "n_active": wpos, "n_inactive": wneg,
+            "auroc_active_higher": round(pair_sum / pair_n, 4) if pair_n else None,
+            "mean_active": None, "mean_inactive": None,
+            "note": (f"{len(mixed)} family/families hold both outcomes; "
+                     f"{pair_n} Active/Inactive pairs compared within their own family, "
+                     "so the family is controlled for - trust this above the other two"
+                     if pair_n else
+                     "empty: no family holds both outcomes, so no comparison is free of "
+                     "the family confound"),
+        })
+
     scored = [r for r in rows if _as_float(r.get("score")) is not None]
     scored.sort(key=lambda r: r["score"], reverse=True)
     k = min(top_k, len(scored))
@@ -703,11 +812,13 @@ def sweep(bundles: Dict[str, Dict], base: Dict, grids: Dict[str, List[float]],
         seq_rows = sequence_table(bundles, metrics)
         ev = {(e["metric"], e["level"]): e for e in evaluate(seq_rows, ["score"], top_k=top_k)}
         var, fam = ev.get(("score", "variant"), {}), ev.get(("score", "family"), {})
+        within = ev.get(("score", "within_family"), {})
         topk = next((e for e in evaluate(seq_rows, [], top_k=top_k)
                      if e["metric"].startswith("top")), {})
         rows.append({
             "tradeoff": tradeoff, "bad_llr": bad_llr, "implausible_percentile": pct,
             "penalty_per_risk": round(lam, 4) if not math.isnan(lam) else "per-family",
+            "auroc_within_family": within.get("auroc_active_higher"),
             "auroc_variant": var.get("auroc_active_higher"),
             "auroc_family": fam.get("auroc_active_higher"),
             "mean_score_active": var.get("mean_active"),
@@ -905,6 +1016,7 @@ def run_rank_stage(args, out_root: Path) -> Dict:
     write_csv(summary / "ranking_all.csv", metrics)
     write_csv(summary / "substitutions_all.csv", rows)
     write_csv(summary / "families.csv", family_table(bundles, metrics, mpnn_info))
+    write_csv(summary / "wildtypes.csv", wildtype_table(seq_rows))
 
     ev = evaluate(seq_rows, ["score"] + FIXED_METRICS, top_k=args.top_k)
     if ev:
@@ -941,12 +1053,21 @@ def report(result: Dict, args):
         gain = "  n/a" if d["delta_T"] is None else f"{d['delta_T']:+5.1f}"
         print(f"  {d['rank_overall']:>3}. {d['label']:<34} score {d['score']:+7.2f}  "
               f"dT {gain}  bad: both {d['n_bad_both']:>2}, one {d['n_bad_one']:>2}")
-    fam_rows = [e for e in ev if e["level"] == "family" and e["auroc_active_higher"] is not None]
-    if fam_rows:
-        print("\nAgainst the experimental outcome, families as the unit "
-              f"({fam_rows[0]['n_active']} Active, {fam_rows[0]['n_inactive']} Inactive):")
-        for e in sorted(fam_rows, key=lambda e: -abs(e["auroc_active_higher"] - 0.5))[:6]:
+    # Within-family first when the data allows it: it is the only level where
+    # the comparison is not between families, so it answers the question the
+    # other two only approximate.
+    shown = False
+    for level, unit in (("within_family", "inside the families that hold both outcomes"),
+                        ("family", "families as the unit")):
+        at = [e for e in ev if e["level"] == level and e["auroc_active_higher"] is not None]
+        if not at:
+            continue
+        print(f"\nAgainst the experimental outcome, {unit} "
+              f"({at[0]['n_active']} Active, {at[0]['n_inactive']} Inactive):")
+        for e in sorted(at, key=lambda e: -abs(e["auroc_active_higher"] - 0.5))[:6]:
             print(f"  {e['metric']:<18} AUROC {e['auroc_active_higher']:.2f}")
+        shown = True
+    if shown:
         print("  (0.5 is no separation; below 0.5 means lower values go with Active)")
 
 
@@ -1076,6 +1197,8 @@ def main(argv=None) -> int:
     print(f"  summary/sequences.csv        one row per sequence, every family")
     print(f"  summary/ranking_all.csv      one row per variant, as the ranking sees it")
     print(f"  summary/families.csv         one row per family")
+    print(f"  summary/wildtypes.csv        the wildtypes on the absolute axes, and "
+          f"how many variants beat them")
     if result["evaluation"]:
         print(f"  summary/evaluation.csv       the scores against Active/Inactive")
     if result["sweep"]:
