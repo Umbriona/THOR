@@ -362,13 +362,17 @@ named rather than silently dropped.
 `generate_thor.py` takes one backbone at a time, because ProteinMPNN features
 describe a single chain — so `--structure` and `--fasta` cannot be combined.
 This driver closes that gap: it runs `generate_thor.py` once per FASTA record,
-pairing each with the structure of the same name, then writes the per-run
-tables and figures plus one combined CSV.
+pairing each with the structure of the same name, optionally repairs what the
+two models reject, then writes the per-run tables and figures plus one combined
+CSV. It is the whole Colab notebook as a batch job, and the generating
+counterpart of `score_sequences.py`: the same two inputs, a FASTA and a
+directory of structures.
 
 ```
 python generate_thor_structures.py \
     --run_dir RUN --fasta seqs.fasta --structure_dir structures/ \
     --output_dir out/ --mpnn_dir ProteinMPNN --mpnn_weight 0.3 \
+    --repair top --repair_top 5 \
     -- --replicates 10 --esm_filter_threshold 3.0
 ```
 
@@ -379,16 +383,44 @@ python generate_thor_structures.py \
 | `--output_dir` | **required.** Each record gets a subdirectory; `all_variants.csv` collects them |
 | `--seq_source` | `fasta` (default) fails if sequence and chain disagree; `structure` generates from the resolved chain |
 | `--require_structure` | fail a record with no structure instead of running it ESM-only |
-| `--only`, `--dry_run`, `--no_summary` | |
+| `--repair` | `none` (default), `top` or `all` — run `repair_variants.py` on each record |
+| `--repair_top`, `--repair_mode` | how many per record; `model_best` (default) or `wildtype` |
+| `--tradeoff`, `--bad_llr`, `--implausible_percentile` | which variants are worth repairing is a ranking question, so these are the ranking settings |
+| `--zip`, `--only`, `--dry_run`, `--no_summary` | |
 | *after `--`* | passed straight to `generate_thor.py`, so every flag it takes is available |
+
+Repair runs the same two models as the generator and names their flags
+identically, so it inherits `--device`, `--gpu`, `--batch_tokens`, `--max_length`,
+`--hf_model`, `--esm_bf16`, `--ogt_config`, `--ogt_weights` and `--skip_ogt`
+from the passthrough rather than restating them — one place to set them, and no
+way for the two halves to disagree. It needs the scoring probabilities, so
+`generate_thor.py` must have had `--store_scoring_probs`; a record without them
+is reported rather than silently left unrepaired, and a repair that fails leaves
+the generation intact instead of failing the record. Every changed position
+across every record lands in `all_repairs.csv`. Budget roughly one scoring pass
+per repaired sequence, which is why `top` is the sensible default rather than
+`all`.
 
 A record with no structure runs ESM-only with a warning, and a record whose run
 fails is reported and skipped so the rest still finish — the exit status is
 non-zero if any failed. ESM is loaded once per record, about a minute each:
 fine for tens of proteins, worth rethinking for hundreds.
 
-Wrapper: `generate_thor_structures.sh` (SLURM + Singularity). It bind-mounts the
-ProteinMPNN checkout into the container, which does not contain it.
+Wrapper: `generate_thor_structures.sh` (SLURM + Singularity), built on the same
+sub-path scheme as `score_sequences.sh`. `FASTA_SUBPATH` and `STRUCTURE_SUBPATH`
+are read under `data/`, `RUN_SUBPATH` and `OUTPUT_NAME` under `results/`, and
+the script derives from each both the host path it checks before submitting and
+the path the container sees — a host path passed straight through comes back as
+"No such file" from inside the container. ProteinMPNN is the exception: it is
+bind-mounted at its own location, so the same string works on both sides, and
+the script searches for a checkout in the repo, beside it and in `$HOME` before
+giving up with the clone command.
+
+```
+FASTA_SUBPATH=my_set/wildtypes.fasta \
+STRUCTURE_SUBPATH=my_set/Structures \
+RUN_SUBPATH=thor_run_2026 sbatch generate_thor_structures.sh
+```
 
 ### `scripts/summarise_variants.py` — tables and figures from a variant FASTA
 The Colab notebook's post-processing as a script, so a cluster run and a
