@@ -304,8 +304,30 @@ numbers over a grid of settings. The sweep lists need `=` for negative values
 (`--sweep_bad_llr=-1,-2`), or argparse reads the leading minus as a flag.
 
 `score_sequences.sh` submits the GPU half, the same shape as the other job
-scripts: `FASTA`, `STRUCTURE_DIR` and `OUTPUT_DIR` at the top, ProteinMPNN
-bind-mounted from a checkout.
+scripts. Each location is a single sub-path at the top — `FASTA_SUBPATH` and
+`STRUCTURE_SUBPATH` under `data/`, `OUTPUT_NAME` under `results/` — and the
+script derives two forms from each: the host path it checks before submitting,
+and the path the container sees, since the binds rename `data/` to `/data`.
+A host path passed straight through comes back as "No such FASTA". ProteinMPNN
+is the exception: it is bind-mounted at its own location, so the same string
+works on both sides.
+
+### `scripts/validating_scores.ipynb` — did the scores match the experiments?
+The other direction from `score_sequences.py`: given outcomes you already have,
+does the score track them, and at which trade-off? Point it at an output
+directory or at the zip, and it checks the run is complete, plots the score
+against the outcome family by family, ranks each quantity by AUROC, and
+recomputes the whole trade-off curve from `sequences.csv` — exactly as
+`variant_ranking.score_metrics` does it, so the cluster's own sweep points land
+on the recomputed lines.
+
+Only the trade-off is free in the notebook. `bad_llr` and
+`implausible_percentile` change `risk` itself, which means re-walking the
+substitutions; that is the rank stage's job, and it needs no GPU.
+
+Read the family-level numbers first. Where a dataset records one outcome per
+wildtype, the per-variant AUROC is between-family and confounded, and the
+notebook says so beside every number.
 
 ### `scripts/generate_thor_structures.py` — a FASTA plus a directory of structures
 `generate_thor.py` takes one backbone at a time, because ProteinMPNN features
